@@ -39,7 +39,6 @@ var _info: Label
 var _legend: TextureRect
 var _legend_lo: Label
 var _legend_hi: Label
-var _press_pos := Vector2.ZERO
 
 
 func _ready() -> void:
@@ -91,23 +90,21 @@ func _value(p: Dictionary, k: int, v: int) -> float:
 
 
 func _unhandled_input(event: InputEvent) -> void:
-	if event is InputEventMouseButton and event.button_index == MOUSE_BUTTON_LEFT:
-		if event.pressed:
-			_press_pos = event.position
-		elif event.position.distance_to(_press_pos) < 4.0:
-			probe_screen(event.position)
-	elif event is InputEventKey and event.pressed and not event.echo:
+	if event is InputEventKey and event.pressed and not event.echo:
 		match event.keycode:
 			KEY_V:
 				variable = ((variable + 1) % Variable.size()) as Variable
 			KEY_T:
-				_track.visible = not _track.visible
-			KEY_ESCAPE:
-				show_profile(-1)
+				if _track:
+					_track.visible = not _track.visible
 
 
 ## Cast a ray from the camera through a screen point and probe where it lands.
 func probe_screen(screen_pos: Vector2) -> void:
+	if _positions.is_empty() or terrain.heights.is_empty():
+		_info.text = "ADCP data or terrain unavailable; cannot probe."
+		push_warning("ADCP probe: data or terrain unavailable")
+		return
 	var from := terrain.to_local(camera.project_ray_origin(screen_pos))
 	var dir := terrain.global_basis.inverse() * camera.project_ray_normal(screen_pos)
 	var hit = terrain.intersect_ray(from, dir, camera.far)
