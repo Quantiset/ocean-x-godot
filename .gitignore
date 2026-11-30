@@ -4,3 +4,4 @@
 
 # Downloaded public data (re-fetched by tools/fill_gaps.py)
 tools/cache/
+data/CTD/*
