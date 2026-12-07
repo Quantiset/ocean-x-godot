@@ -29,6 +29,18 @@ func _unhandled_input(event: InputEvent) -> void:
 		_apply()
 
 
+## Smoothly move the orbit target (and optionally the distance) to a point.
+func focus_on(point: Vector3, new_distance := -1.0) -> void:
+	var from_target := target
+	var from_distance := distance
+	var to_distance := new_distance if new_distance > 0.0 else distance
+	var tween := create_tween().set_trans(Tween.TRANS_CUBIC).set_ease(Tween.EASE_OUT)
+	tween.tween_method(func(t: float) -> void:
+		target = from_target.lerp(point, t)
+		distance = lerpf(from_distance, to_distance, t)
+		_apply(), 0.0, 1.0, 0.6)
+
+
 func _apply() -> void:
 	var rot := Basis.from_euler(Vector3(deg_to_rad(pitch), deg_to_rad(yaw), 0))
 	look_at_from_position(target + rot * Vector3(0, 0, distance), target)

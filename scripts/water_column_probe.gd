@@ -1,12 +1,13 @@
 class_name WaterColumnProbe
-extends Node3D
-## Click the seafloor to see a water-column cylinder built from the ship's ADCP
+extends DataLayer
+## Click the seafloor to add a water-column cylinder built from the ship's ADCP
 ## (data/adcp.json, made by tools/convert_adcp.py). ADCP only exists along the
 ## ship track (drawn on the seafloor), so the click snaps to the nearest
-## 5-minute profile.
+## 5-minute profile. Clicking a profile that already has a cylinder removes it.
+## The whole ADCP source is a single layer in the layers panel; its eye shows or
+## hides the track and every cylinder.
 ##   V  switch variable (current speed / backscatter)
-##   T  show or hide the ADCP track
-##   Esc  clear the cylinder
+##   Esc  clear all cylinders
 
 enum Variable { SPEED, BACKSCATTER }
 
@@ -30,15 +31,19 @@ const NO_DATA := Color(0.35, 0.37, 0.4)
 var depths: PackedFloat32Array
 var profiles: Array
 var ranges := {}  # Variable -> Vector2(min, max) for the colour scale
-var current := -1  # index of the profile on display
+var _columns := {}  # profile index -> MeshInstance3D of the active columns
+var _columns_visible := true  # the layer row's eye; the track itself is always shown
+var _press := Vector2.ZERO
+var _pressed := false
+var _message := ""
 
 var _positions := PackedVector2Array()  # profile x,z in local space
-var _column: MeshInstance3D
 var _track: MeshInstance3D
-var _info: Label
-var _legend: TextureRect
-var _legend_lo: Label
-var _legend_hi: Label
+var _column_root: Node3D
+
+
+func _init() -> void:
+	layer_name = "ADCP"
 
 
 func _ready() -> void:
@@ -48,12 +53,13 @@ func _ready() -> void:
 	if terrain.mesh:
 		_on_terrain_rebuilt()
 	terrain.rebuilt.connect(_on_terrain_rebuilt)
+	items_changed.emit()
 
 
 func _load() -> bool:
 	var text := FileAccess.get_file_as_string(adcp_path)
 	if text.is_empty():
-		_info.text = "No ADCP data. Run tools/convert_adcp.py"
+		_set_message("No ADCP data. Run tools/convert_adcp.py")
 		return false
 	var data: Dictionary = JSON.parse_string(text)
 	depths = PackedFloat32Array(data.depth_m)
@@ -76,8 +82,8 @@ func _on_terrain_rebuilt() -> void:
 	for i in profiles.size():
 		var p := terrain.utm_to_world(profiles[i].easting, profiles[i].northing)
 		_positions[i] = Vector2(p.x, p.z)
-	_build_track()
 	_refresh()
+	items_changed.emit()
 
 
 ## Value of a variable at depth bin k, or NAN.
@@ -90,19 +96,25 @@ func _value(p: Dictionary, k: int, v: int) -> float:
 
 
 func _unhandled_input(event: InputEvent) -> void:
-	if event is InputEventKey and event.pressed and not event.echo:
-		match event.keycode:
-			KEY_V:
-				variable = ((variable + 1) % Variable.size()) as Variable
-			KEY_T:
-				if _track:
-					_track.visible = not _track.visible
+	if event is InputEventMouseButton and event.button_index == MOUSE_BUTTON_LEFT:
+		# Only a click (not an orbit drag) that no other layer handled probes the seafloor.
+		if event.pressed:
+			_press = event.position
+			_pressed = true
+		elif _pressed:
+			_pressed = false
+			if event.position.distance_to(_press) < 4.0:
+				probe_screen(event.position)
+	elif event is InputEventKey and event.pressed and not event.echo and event.keycode == KEY_ESCAPE:
+		clear_columns()
 
 
 ## Cast a ray from the camera through a screen point and probe where it lands.
 func probe_screen(screen_pos: Vector2) -> void:
+	if not layer_visible:
+		return
 	if _positions.is_empty() or terrain.heights.is_empty():
-		_info.text = "ADCP data or terrain unavailable; cannot probe."
+		_set_message("ADCP data or terrain unavailable; cannot probe.")
 		push_warning("ADCP probe: data or terrain unavailable")
 		return
 	var from := terrain.to_local(camera.project_ray_origin(screen_pos))
@@ -113,9 +125,9 @@ func probe_screen(screen_pos: Vector2) -> void:
 	var i := nearest_profile(Vector2(hit.x, hit.z))
 	var km := _positions[i].distance_to(Vector2(hit.x, hit.z)) / terrain.world_per_meter() / 1000.0
 	if km > max_snap_km:
-		_info.text = "No ADCP data here (nearest ship track is %.0f km away).\nClick closer to the ship's path (thin line)." % km
+		_set_message("No ADCP data here (nearest ship track is %.0f km away). Click closer to the ship's path (thin line)." % km)
 		return
-	show_profile(i, km)
+	toggle_profile(i, km)
 
 
 func nearest_profile(xz: Vector2) -> int:
@@ -129,50 +141,117 @@ func nearest_profile(xz: Vector2) -> int:
 	return best
 
 
-## Show profile i as a cylinder (-1 clears). snap_km is only used for the label.
-func show_profile(i: int, snap_km := 0.0) -> void:
-	current = i
-	_refresh(snap_km)
+## Add a cylinder for profile i, or remove it if it is already shown.
+## snap_km is only used for the label.
+func toggle_profile(i: int, snap_km := 0.0) -> void:
+	if _columns.has(i):
+		_columns[i].queue_free()
+		_columns.erase(i)
+		_set_message("")
+		return
+	_columns[i] = _make_column_node(i)
+	if not _columns_visible:
+		_columns_visible = true
+		item_state_changed.emit(0)
+	_apply_visibility()
+	selection_changed.emit(self, 0, _profile_metadata(i))
+	_set_message("Snapped %.1f km to nearest profile." % snap_km if snap_km > 0.05 else "")
 
 
-func _refresh(snap_km := 0.0) -> void:
+func clear_columns() -> void:
+	for column in _columns.values():
+		column.queue_free()
+	_columns.clear()
+	_set_message("")
+
+
+func _hint() -> String:
+	return "Ship ADCP (75 kHz). Click near the ship track on the seafloor to add or remove a water column. Esc clears all columns."
+
+
+func _make_column_node(i: int) -> MeshInstance3D:
+	var base := Vector3(_positions[i].x, 0.0, _positions[i].y)
+	var node := MeshInstance3D.new()
+	node.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	node.mesh = _build_column(profiles[i], terrain.depth_at_world(base))
+	node.position = base
+	_column_root.add_child(node)
+	return node
+
+
+## Rebuild legend, track and every cylinder (variable or terrain changed).
+func _refresh() -> void:
 	if not is_node_ready() or profiles.is_empty():
 		return
-	var info: Dictionary = VAR_INFO[variable]
-	var rng: Vector2 = ranges[variable]
-	_legend.texture = _legend_texture(variable)
-	_legend_lo.text = info.fmt % rng.x
-	_legend_hi.text = (info.fmt % rng.y) + " " + info.unit
 	_build_track()
-	if current < 0:
-		_column.mesh = null
-		_info.text = "Water column: ship ADCP (75 kHz)\nClick the seafloor near the ship track.\n[V] variable  [T] track  [Esc] clear"
+	legend_changed.emit()
+	if _positions.is_empty():
 		return
-	var p: Dictionary = profiles[current]
-	var base := Vector3(_positions[current].x, 0.0, _positions[current].y)
-	var floor_m := terrain.depth_at_world(base)
-	_column.mesh = _build_column(p, floor_m)
-	_column.position = base
+	for i in _columns.keys():
+		_columns[i].queue_free()
+		_columns[i] = _make_column_node(i)
+	_apply_visibility()
 
-	var good := 0
+
+func _apply_visibility() -> void:
+	if _track:
+		_track.visible = layer_visible
+	if _column_root:
+		_column_root.visible = layer_visible and _columns_visible
+
+
+func get_items() -> Array:
+	return [] if profiles.is_empty() else [{"id": 0, "name": "Ship track"}]
+
+
+func set_item_visible(_id: int, value: bool) -> void:
+	_columns_visible = value
+	_apply_visibility()
+
+
+func is_item_visible(_id: int) -> bool:
+	return _columns_visible
+
+
+func get_focus(_id: int) -> Dictionary:
+	if _positions.is_empty():
+		return {}
+	var lo := Vector2(INF, INF)
+	var hi := Vector2(-INF, -INF)
+	for p in _positions:
+		lo = lo.min(p)
+		hi = hi.max(p)
+	var mid := (lo + hi) * 0.5
+	var point := terrain.to_global(Vector3(mid.x, 0.0, mid.y))
+	return {"point": point, "distance": maxf((hi - lo).length() * 1.2, 5.0)}
+
+
+func get_metadata(_id: int) -> Dictionary:
+	if profiles.is_empty():
+		return super(_id)
+	return make_metadata("ADCP ship track", {
+		"Instrument": "Ship ADCP (75 kHz)",
+		"Time": "%s to %s" % [profiles[0].time, profiles[-1].time],
+		"Depth range": "%.0f-%.0f m" % [depths[0], depths[-1]],
+	})
+
+
+func _profile_metadata(i: int) -> Dictionary:
+	var p: Dictionary = profiles[i]
 	var deepest := 0.0
+	var shallowest := -1.0
 	for k in depths.size():
 		if not is_nan(_value(p, k, variable)):
-			good += 1
 			deepest = depths[k]
-	var surf := _first_valid(p)
-	var lines := [
-		"%s: ship ADCP (75 kHz)" % info.name,
-		"%s   %.4f°N  %.4f°E" % [p.time, p.lat, p.lon],
-		"Seafloor %.0f m · data to %.0f m (%d bins)" % [-floor_m, deepest, good],
-	]
-	if surf >= 0:
-		var uv := Vector2(p.u[surf], p.v[surf])
-		lines.append("Near-surface current %.2f m/s toward %03.0f°" % [uv.length(), fposmod(rad_to_deg(atan2(uv.x, uv.y)), 360.0)])
-	if snap_km > 0.05:
-		lines.append("Snapped %.1f km to nearest profile" % snap_km)
-	lines.append("[V] variable  [T] track  [Esc] clear")
-	_info.text = "\n".join(lines)
+			if shallowest < 0.0:
+				shallowest = depths[k]
+	return make_metadata("ADCP profile %d" % (i + 1), {
+		"Instrument": "Ship ADCP (75 kHz)",
+		"Time": p.time,
+		"Latitude": "%.4f" % p.lat,
+		"Longitude": "%.4f" % p.lon,
+		"Depth range": "%.0f-%.0f m" % [maxf(shallowest, 0.0), deepest],
+	})
 
 
 func _first_valid(p: Dictionary) -> int:
@@ -338,39 +417,39 @@ func _legend_texture(v: int) -> GradientTexture2D:
 
 
 func _build_ui() -> void:
-	_column = MeshInstance3D.new()
-	_column.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
-	add_child(_column)
+	_column_root = Node3D.new()
+	add_child(_column_root)
 	_track = MeshInstance3D.new()
 	_track.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 	add_child(_track)
 
-	var layer := CanvasLayer.new()
-	add_child(layer)
-	var panel := PanelContainer.new()
-	panel.position = Vector2(16, 16)
-	var style := StyleBoxFlat.new()
-	style.bg_color = Color(0.04, 0.07, 0.12, 0.78)
-	style.set_corner_radius_all(6)
-	style.set_content_margin_all(12)
-	panel.add_theme_stylebox_override("panel", style)
-	layer.add_child(panel)
-	var box := VBoxContainer.new()
-	box.add_theme_constant_override("separation", 6)
-	panel.add_child(box)
-	_info = Label.new()
-	_info.add_theme_font_size_override("font_size", 15)
-	box.add_child(_info)
-	_legend = TextureRect.new()
-	_legend.custom_minimum_size = Vector2(300, 12)
-	_legend.stretch_mode = TextureRect.STRETCH_SCALE
-	box.add_child(_legend)
-	var row := HBoxContainer.new()
-	box.add_child(row)
-	_legend_lo = Label.new()
-	_legend_hi = Label.new()
-	_legend_hi.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	_legend_hi.horizontal_alignment = HORIZONTAL_ALIGNMENT_RIGHT
-	for l in [_legend_lo, _legend_hi]:
-		l.add_theme_font_size_override("font_size", 13)
-		row.add_child(l)
+
+# --- DataLayer API for the colour bar and info sections ---
+
+func get_variables() -> Array:
+	return Variable.keys().map(func(k: String) -> String: return VAR_INFO[Variable[k]].name)
+
+
+func get_variable() -> int:
+	return variable
+
+
+func set_variable(index: int) -> void:
+	variable = index as Variable
+
+
+func get_legend() -> Dictionary:
+	if ranges.is_empty():
+		return {}
+	var info: Dictionary = VAR_INFO[variable]
+	var rng: Vector2 = ranges[variable]
+	return {"texture": _legend_texture(variable), "lo": info.fmt % rng.x, "hi": (info.fmt % rng.y) + " " + info.unit}
+
+
+func get_info_text() -> String:
+	return _hint() if _message.is_empty() else _hint() + "\n\n" + _message
+
+
+func _set_message(text: String) -> void:
+	_message = text
+	info_changed.emit()

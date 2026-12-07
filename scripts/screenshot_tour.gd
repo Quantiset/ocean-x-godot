@@ -32,6 +32,7 @@ func _run() -> void:
 		camera.set("yaw", s[3])
 		camera.set("pitch", s[4])
 		camera.call("_apply")
+		probe.clear_columns()
 		if s.size() > 5:
 			var i := _best_profile_near(s[5])
 			probe.variable = s[6]
@@ -42,10 +43,8 @@ func _run() -> void:
 			var floor_pt := Vector3(p.x, 0, p.y)
 			floor_pt.y = probe.terrain.world_y(probe.terrain.depth_at_world(floor_pt))
 			probe.probe_screen(camera.unproject_position(floor_pt))
-			if probe.current != i:
-				push_error("Click landed on profile %d, expected %d" % [probe.current, i])
-		else:
-			probe.show_profile(-1)
+			if not probe._columns.has(i):
+				push_error("Click landed on the wrong profile, expected %d" % i)
 		for f in 4:
 			await get_tree().process_frame
 		await RenderingServer.frame_post_draw

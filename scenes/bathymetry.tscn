@@ -5,6 +5,7 @@
 [ext_resource type="Script" uid="uid://by0g0tko02poq" path="res://scripts/water_column_probe.gd" id="3_probe"]
 [ext_resource type="Script" uid="uid://blw7das4rdk8p" path="res://scripts/screenshot_tour.gd" id="4_tour"]
 [ext_resource type="Script" uid="uid://br6an12rjwc4p" path="res://scripts/ctd_profile_viewer.gd" id="5_ctd"]
+[ext_resource type="Script" path="res://scripts/layers_ui.gd" id="6_ui"]
 
 [sub_resource type="StandardMaterial3D" id="StandardMaterial3D_plic2"]
 cull_mode = 2
@@ -61,11 +62,13 @@ script = ExtResource("3_probe")
 terrain = NodePath("../Terrain")
 camera = NodePath("../Camera")
 
-[node name="CTDProfileViewer" type="Node3D" parent="." unique_id=1714176931 node_paths=PackedStringArray("terrain", "camera", "probe")]
+[node name="CTDProfileViewer" type="Node3D" parent="." unique_id=1714176931 node_paths=PackedStringArray("terrain", "camera")]
 script = ExtResource("5_ctd")
 terrain = NodePath("../Terrain")
 camera = NodePath("../Camera")
-probe = NodePath("../WaterColumnProbe")
+
+[node name="LayersUI" type="CanvasLayer" parent="." unique_id=1714176932]
+script = ExtResource("6_ui")
 
 [node name="ScreenshotTour" type="Node" parent="." unique_id=1125860884 node_paths=PackedStringArray("camera", "probe")]
 script = ExtResource("4_tour")

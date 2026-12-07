@@ -1,8 +1,10 @@
-extends Node3D
+extends DataLayer
+## CTD casts as markers on the seafloor. Clicking a marker adds that cast's
+## water-column viewer; the layers panel (or Esc) removes it. While a cast's
+## column is on, its marker is hidden.
 
 @export var terrain: BathymetryTerrain
 @export var camera: Camera3D
-@export var probe: WaterColumnProbe
 @export_file("*.json") var data_path := "res://data/ctd_profiles.json"
 @export var radius_m := 500.0
 @export var hit_radius_px := 14.0
@@ -16,19 +18,21 @@ var profiles: Array = []
 var ranges := [Vector2(INF, -INF), Vector2(INF, -INF)]
 var positions: Array = []
 var floors: Array = []
-var current := -1
+var current := -1  # last selected cast
 var parameter := 0
 var _press := Vector2.ZERO
 var _pressed := false
-var _column: MeshInstance3D
+var _columns := {}  # cast index -> MeshInstance3D; a cast with a column hides its marker
+var _marker_nodes: Array = []  # MeshInstance3D or null, aligned with profiles
 var _markers: Node3D
-var _info: Label
-var _status: Label
-var _legend: TextureRect
-var _legend_text: Label
-var _choice: OptionButton
+var _status_text := ""
+var _choice: PopupMenu
 var _matches: Array[int] = []
 var _error := ""
+
+
+func _init() -> void:
+	layer_name = "CTD"
 
 
 func _ready() -> void:
@@ -97,6 +101,7 @@ func _on_terrain_rebuilt() -> void:
 		child.queue_free()
 	positions.clear()
 	floors.clear()
+	_marker_nodes.clear()
 	var off_grid := 0
 	var no_data := 0
 	var land := 0
@@ -117,9 +122,11 @@ func _on_terrain_rebuilt() -> void:
 			else:
 				no_data += 1
 			positions.append(null)
+			_marker_nodes.append(null)
 		elif floor_m >= 0.0:
 			land += 1
 			positions.append(null)
+			_marker_nodes.append(null)
 		else:
 			pos.y = terrain.world_y(floor_m) + marker_mesh.radius + 0.03
 			positions.append(pos)
@@ -128,15 +135,18 @@ func _on_terrain_rebuilt() -> void:
 			marker.position = pos
 			marker.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 			_markers.add_child(marker)
+			_marker_nodes.append(marker)
 		floors.append(floor_m)
-	_status.text = "Markers: %d shown; %d off-grid, %d no terrain data, %d on land." % [
+	_status_text = "Markers: %d shown; %d off-grid, %d no terrain data, %d on land." % [
 		profiles.size() - off_grid - no_data - land, off_grid, no_data, land]
 	if off_grid + no_data + land > 0:
-		print("CTD profiles: " + _status.text)
+		print("CTD profiles: " + _status_text)
 	if current >= 0 and positions[current] == null:
 		current = -1
 	_choice.hide()
 	_refresh()
+	items_changed.emit()
+	info_changed.emit()
 
 
 func _unhandled_input(event: InputEvent) -> void:
@@ -146,19 +156,18 @@ func _unhandled_input(event: InputEvent) -> void:
 			_press = event.position
 		elif _pressed:
 			_pressed = false
-			if event.position.distance_to(_press) < 4.0:
-				_click(event.position)
+			if event.position.distance_to(_press) < 4.0 and _click(event.position):
+				get_viewport().set_input_as_handled()
 	elif event is InputEventKey and event.pressed and not event.echo and event.keycode == KEY_ESCAPE:
-		if current >= 0 or _choice.visible:
-			_clear()
-		elif probe.current >= 0:
-			probe.show_profile(-1)
+		clear_columns()
 
 
-func _click(screen: Vector2) -> void:
+func _click(screen: Vector2) -> bool:
 	_matches.clear()
+	if not layer_visible:
+		return false
 	for i in positions.size():
-		if positions[i] == null:
+		if positions[i] == null or _columns.has(i):
 			continue
 		var local: Vector3 = positions[i]
 		var point := terrain.to_global(local)
@@ -171,76 +180,151 @@ func _click(screen: Vector2) -> void:
 		if hit == null or origin.distance_to(hit) >= origin.distance_to(target) - 0.01:
 			_matches.append(i)
 	if _matches.is_empty():
-		_clear()
-		probe.probe_screen(screen)
-	elif _matches.size() == 1:
-		_select(_matches[0])
+		return false
+	if _matches.size() == 1:
+		_toggle_column(_matches[0])
 	else:
-		probe.show_profile(-1)
-		current = -1
-		_column.mesh = null
 		_choice.clear()
-		_choice.add_item("Choose overlapping profile...")
 		for i in _matches:
 			var p: Dictionary = profiles[i]
 			_choice.add_item("%s | %s | %s %s" % [p.filenames[0], p.source_type, p.date, p.time])
-		_choice.selected = 0
-		_choice.show()
-		_refresh()
-		_choice.show_popup()
+		_choice.popup(Rect2i(Vector2i(screen), Vector2i.ZERO))
+	return true
+
+
+## Add or remove a cast's column; adding also selects it.
+func _toggle_column(index: int) -> void:
+	_choice.hide()
+	if _columns.has(index):
+		set_item_visible(index, false)
+	else:
+		set_item_visible(index, true)
+		_select(index)
+	item_state_changed.emit(index)
 
 
 func _select(index: int) -> void:
-	probe.show_profile(-1)
 	current = index
+	selection_changed.emit(self, index, get_metadata(index))
+
+
+func clear_columns() -> void:
 	_choice.hide()
-	_refresh()
+	var shown := _columns.keys()
+	for column in _columns.values():
+		column.queue_free()
+	_columns.clear()
+	for index in shown:
+		_apply_cast_visibility(index)
+		item_state_changed.emit(index)
 
 
-func _clear() -> void:
-	current = -1
-	_choice.hide()
-	_refresh()
+func _set_column(index: int) -> void:
+	if _columns.has(index):
+		_columns[index].queue_free()
+	var column := MeshInstance3D.new()
+	column.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	column.position = Vector3(positions[index].x, 0, positions[index].z)
+	column.mesh = _make_column(profiles[index].samples, -floors[index])
+	column.visible = layer_visible
+	_columns[index] = column
+	add_child(column)
 
 
+## Rebuild legend and every active column (parameter or terrain changed).
 func _refresh() -> void:
-	if not _info:
+	if not _markers:
 		return
+	for index in _columns.keys():
+		if positions[index] == null:
+			_columns[index].queue_free()
+			_columns.erase(index)
+		else:
+			_set_column(index)
+	_apply_visibility()
+	legend_changed.emit()
+	info_changed.emit()
+
+
+func get_variables() -> Array:
+	return NAMES.duplicate()
+
+
+func get_variable() -> int:
+	return parameter
+
+
+func set_variable(index: int) -> void:
+	parameter = index
+	_refresh()
+
+
+func get_legend() -> Dictionary:
 	var r: Vector2 = ranges[parameter]
-	if is_finite(r.x):
-		_legend.texture = _legend_texture()
-		_legend_text.text = "Global %s: %.3f to %.3f %s (no clipping)" % [NAMES[parameter], r.x, r.y, UNITS[parameter]]
-	else:
-		_legend.texture = null
-		_legend_text.text = "No %s values in dataset." % NAMES[parameter].to_lower()
+	if not is_finite(r.x):
+		return {"texture": null, "lo": "No values", "hi": ""}
+	return {"texture": _legend_texture(), "lo": "%.3f" % r.x, "hi": "%.3f %s" % [r.y, UNITS[parameter]]}
+
+
+func get_info_text() -> String:
 	if not _error.is_empty():
-		_info.text = _error
-		return
-	if current < 0:
-		_column.mesh = null
-		_info.text = "Processed profiles: click a yellow marker.\nDrag to orbit; right/middle drag to pan; wheel to zoom.\nEsc clears the active viewer."
-		return
-	var p: Dictionary = profiles[current]
+		return _error
+	return "CTD casts. Click a yellow marker on the seafloor to show its column (the marker hides while its column is on). Esc clears all columns.\n\n" + _status_text
+
+
+func get_items() -> Array:
+	var items := []
+	for i in positions.size():
+		if positions[i] != null:
+			items.append({"id": i, "name": "Cast %d" % (i + 1)})
+	return items
+
+
+## The cast eye shows or hides that cast's column; the marker is shown while it is off.
+func set_item_visible(id: int, value: bool) -> void:
+	if value and not _columns.has(id) and id >= 0 and id < positions.size() and positions[id] != null:
+		_set_column(id)
+	elif not value and _columns.has(id):
+		_columns[id].queue_free()
+		_columns.erase(id)
+	_apply_cast_visibility(id)
+
+
+func is_item_visible(id: int) -> bool:
+	return _columns.has(id)
+
+
+func _apply_visibility() -> void:
+	for i in _marker_nodes.size():
+		_apply_cast_visibility(i)
+
+
+func _apply_cast_visibility(index: int) -> void:
+	if index < _marker_nodes.size() and _marker_nodes[index]:
+		_marker_nodes[index].visible = layer_visible and not _columns.has(index)
+	if _columns.has(index):
+		_columns[index].visible = layer_visible
+
+
+func get_focus(id: int) -> Dictionary:
+	if id < 0 or id >= positions.size() or positions[id] == null:
+		return {}
+	return {"point": terrain.to_global(positions[id]), "distance": radius_m * terrain.world_per_meter() * 40.0}
+
+
+func get_metadata(id: int) -> Dictionary:
+	if id < 0 or id >= profiles.size():
+		return super(id)
+	var p: Dictionary = profiles[id]
 	var samples: Array = p.samples
-	var floor_depth: float = -floors[current]
-	var start: float = samples[0][0]
-	var end: float = samples[-1][0]
-	var count := 0
-	var lo := INF
-	var hi := -INF
-	for sample in samples:
-		if sample[parameter + 1] != null:
-			var value := float(sample[parameter + 1])
-			count += 1
-			lo = minf(lo, value)
-			hi = maxf(hi, value)
-	var summary := "%d valid samples; %.3f to %.3f %s" % [count, lo, hi, UNITS[parameter]] if count else "No valid %s values." % NAMES[parameter].to_lower()
-	_info.text = "%s | %s\nAliases: %s\n%s %s (time zone not specified)\n%.5f, %.5f\nSeafloor %.1f m; profile %.1f-%.1f m%s\n%s" % [
-		p.source_type, p.filenames[0], ", ".join(p.filenames), p.date, p.time,
-		p.latitude, p.longitude, floor_depth, start, end,
-		" (extends below modeled floor)" if end > floor_depth else "", summary]
-	_column.position = Vector3(positions[current].x, 0, positions[current].z)
-	_column.mesh = _make_column(samples, floor_depth)
+	return make_metadata("Cast %d | %s" % [id + 1, p.filenames[0]], {
+		"Instrument": "CTD (%s)" % p.source_type,
+		"Time": "%s %s" % [p.date, p.time],
+		"Latitude": "%.5f" % p.latitude,
+		"Longitude": "%.5f" % p.longitude,
+		"Depth range": "%.1f-%.1f m" % [samples[0][0], samples[-1][0]],
+	})
+
 
 
 func _sample_at(samples: Array, depth: float, index: int) -> Variant:
@@ -323,63 +407,10 @@ func _legend_texture() -> GradientTexture2D:
 
 
 func _build_ui() -> void:
-	_column = MeshInstance3D.new()
-	_column.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
-	add_child(_column)
 	_markers = Node3D.new()
 	add_child(_markers)
-	var layer := CanvasLayer.new()
-	add_child(layer)
-	var panel := PanelContainer.new()
-	panel.set_anchors_preset(Control.PRESET_TOP_RIGHT)
-	panel.offset_left = -460
-	panel.offset_right = -16
-	panel.offset_top = 16
-	panel.offset_bottom = 16
-	panel.mouse_filter = Control.MOUSE_FILTER_STOP
-	var style := StyleBoxFlat.new()
-	style.bg_color = Color(0.04, 0.07, 0.12, 0.9)
-	style.set_corner_radius_all(6)
-	style.set_content_margin_all(12)
-	panel.add_theme_stylebox_override("panel", style)
-	layer.add_child(panel)
-	var box := VBoxContainer.new()
-	box.custom_minimum_size.x = 420
-	box.add_theme_constant_override("separation", 6)
-	panel.add_child(box)
-	_info = Label.new()
-	_info.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
-	box.add_child(_info)
-	_status = Label.new()
-	_status.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
-	box.add_child(_status)
-	_choice = OptionButton.new()
-	_choice.clip_text = true
-	box.add_child(_choice)
-	_choice.hide()
-	_choice.item_selected.connect(func(index: int) -> void:
-		if index > 0 and index <= _matches.size():
-			_select(_matches[index - 1]))
-	var select := OptionButton.new()
-	select.add_item("Temperature")
-	select.add_item("Salinity")
-	select.add_item("Density (not available yet)")
-	select.set_item_disabled(2, true)
-	select.item_selected.connect(func(index: int) -> void:
-		parameter = index
-		_refresh())
-	box.add_child(select)
-	_legend = TextureRect.new()
-	_legend.custom_minimum_size = Vector2(300, 12)
-	_legend.stretch_mode = TextureRect.STRETCH_SCALE
-	box.add_child(_legend)
-	_legend_text = Label.new()
-	box.add_child(_legend_text)
-	var disclaimer := Label.new()
-	disclaimer.text = "Processed profiles; values may include derived or modeled data.\nGray = missing data. No surface/bottom extrapolation."
-	disclaimer.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
-	box.add_child(disclaimer)
-	var clear := Button.new()
-	clear.text = "Clear profile"
-	clear.pressed.connect(_clear)
-	box.add_child(clear)
+	_choice = PopupMenu.new()
+	_choice.id_pressed.connect(func(id: int) -> void:
+		if id >= 0 and id < _matches.size():
+			_toggle_column(_matches[id]))
+	add_child(_choice)
