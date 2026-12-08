@@ -1,6 +1,7 @@
 extends Node
 ## Renders the images in screenshots/ and quits. Does nothing in a normal run.
 ##   godot --path . --resolution 1920x1080 -- --screenshots
+## Optional: --out=/some/dir to write elsewhere, --only=08,09 to render a subset.
 
 @export var camera: Camera3D
 @export var probe: WaterColumnProbe
@@ -16,6 +17,10 @@ var shots := [
 	["05_central_closeup", Vector3(20, -9, 28), 45.0, 30.0, -30.0],
 	["06_water_column_speed", Vector3(20, -1.6, 28), 9.0, 35.0, -24.0, Vector2(20, 28), WaterColumnProbe.Variable.SPEED],
 	["07_water_column_backscatter", Vector3(20, -1.6, 28), 9.0, 35.0, -24.0, Vector2(20, 28), WaterColumnProbe.Variable.BACKSCATTER],
+	# Ocean effects (OceanFX): shallow reef caustics, and views from below the surface.
+	["08_reef_caustics", Vector3(72, -0.4, -8), 4.0, 30.0, -35.0],
+	["09_underwater_looking_up", Vector3(68.3, -1.0, 12.4), 2.5, 200.0, 32.0],
+	["10_underwater_seamount", Vector3(75, -1.6, -11), 7.0, 160.0, 4.0],
 ]
 
 
@@ -25,8 +30,17 @@ func _ready() -> void:
 
 
 func _run() -> void:
-	DirAccess.make_dir_recursive_absolute(ProjectSettings.globalize_path(OUT_DIR))
+	var out_dir := ProjectSettings.globalize_path(OUT_DIR)
+	var only := PackedStringArray()
+	for arg in OS.get_cmdline_user_args():
+		if arg.begins_with("--out="):
+			out_dir = arg.trim_prefix("--out=")
+		elif arg.begins_with("--only="):
+			only = arg.trim_prefix("--only=").split(",")
+	DirAccess.make_dir_recursive_absolute(out_dir)
 	for s in shots:
+		if not only.is_empty() and not Array(only).any(func(o: String) -> bool: return s[0].begins_with(o)):
+			continue
 		camera.set("target", s[1])
 		camera.set("distance", s[2])
 		camera.set("yaw", s[3])
@@ -45,10 +59,11 @@ func _run() -> void:
 			probe.probe_screen(camera.unproject_position(floor_pt))
 			if not probe._columns.has(i):
 				push_error("Click landed on the wrong profile, expected %d" % i)
-		for f in 4:
+		# Enough frames for particles and animated effects to settle.
+		for f in 8:
 			await get_tree().process_frame
 		await RenderingServer.frame_post_draw
-		var path := ProjectSettings.globalize_path("%s/%s.png" % [OUT_DIR, s[0]])
+		var path := out_dir.path_join("%s.png" % s[0])
 		get_viewport().get_texture().get_image().save_png(path)
 		print("Saved ", path)
 	get_tree().quit()
